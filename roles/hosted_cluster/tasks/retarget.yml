@@ -27,6 +27,11 @@
                cifmw_hosted_cluster_name) | from_yaml
       }}
 
+- name: Remember the management cluster kubeconfig
+  ansible.builtin.set_fact:
+    cifmw_hosted_cluster_management_kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
+    cacheable: true
+
 - name: Retarget OpenShift access at the hosted cluster
   ansible.builtin.set_fact:
     cifmw_openshift_kubeconfig: "{{ cifmw_hosted_cluster_artifacts_dir }}/kubeconfig-{{ cifmw_hosted_cluster_name }}"
@@ -47,7 +52,9 @@
 # deploy_edpm.yml load artifacts/parameters/*.yml sorted by filename, last
 # file wins. This filename sorts after openshift-login-params.yml, so it
 # overrides the management cluster credentials written there for any phase
-# re-loaded from a separate ansible-playbook invocation.
+# re-loaded from a separate ansible-playbook invocation. The name is saved too:
+# the hosted namespace is derived from it, and without it a later run defaults
+# to the first cluster and reads the claims of the wrong one.
 - name: Persist the hosted cluster kubeconfig
   vars:
     _hosted_cluster_params_content: |
@@ -55,7 +62,14 @@
       cifmw_openshift_api: "{{ cifmw_openshift_api }}"
       cifmw_openshift_context: "{{ cifmw_openshift_context }}"
       cifmw_openshift_user: "{{ cifmw_openshift_user }}"
+      cifmw_hosted_cluster_management_kubeconfig: "{{ cifmw_hosted_cluster_management_kubeconfig }}"
+      cifmw_hosted_cluster_name: "{{ cifmw_hosted_cluster_name }}"
       cifmw_hosted_cluster_datacentre_interface: "{{ cifmw_hosted_cluster_datacentre_interface }}"
+      {% if _hosted_cluster_s3_url is defined %}
+      cifmw_openshift_adp_s3_url: "{{ _hosted_cluster_s3_url }}"
+      cifmw_openshift_adp_s3_access_key: "{{ _hosted_cluster_s3_access_key }}"
+      cifmw_openshift_adp_s3_secret_key: "{{ _hosted_cluster_s3_secret_key }}"
+      {% endif %}
       {% if cifmw_openshift_token %}
       cifmw_openshift_token: "{{ cifmw_openshift_token }}"
       {% endif %}
@@ -63,3 +77,4 @@
     dest: "{{ cifmw_basedir }}/artifacts/parameters/zz-hosted-cluster-params.yml"
     content: "{{ _hosted_cluster_params_content | from_yaml | to_nice_yaml }}"
     mode: "0600"
+  no_log: "{{ cifmw_nolog | default(true) | bool }}"

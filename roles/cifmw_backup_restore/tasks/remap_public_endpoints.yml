@@ -1,0 +1,80 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+# The Keystone catalog is in the database, so the restore brings back the
+# public URLs of the cluster the backup came from. The service operators keep
+# the endpoints they have registered and do not replace them, so a restored
+# cloud would advertise routes that its own ingress does not serve. Point the
+# public endpoints whose host is a route generated for this namespace at the
+# ingress domain of this cluster. Endpoints with any other host are left alone.
+- name: Read the ingress domain of this cluster
+  ansible.builtin.command:
+    cmd: oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}'
+  register: _cifmw_backup_restore_ingress_domain
+  changed_when: false
+  failed_when: false
+
+- name: Rewrite the public endpoints in the Keystone catalog
+  when: _cifmw_backup_restore_ingress_domain.stdout | length > 0
+  block:
+    - name: Read the secret of the control plane
+      ansible.builtin.command:
+        cmd: >-
+          oc get openstackcontrolplane -n {{ cifmw_backup_restore_namespace }}
+          -o jsonpath='{.items[0].spec.secret}'
+      register: _cifmw_backup_restore_ctlplane_secret
+      changed_when: false
+
+    - name: Read the database root password
+      ansible.builtin.shell: |
+        set -o pipefail
+        oc get secret {{ _cifmw_backup_restore_ctlplane_secret.stdout }} \
+          -n {{ cifmw_backup_restore_namespace }} \
+          -o jsonpath='{.data.DbRootPassword}' | base64 -d
+      register: _cifmw_backup_restore_db_password
+      changed_when: false
+      no_log: true
+
+    - name: Rewrite the public endpoint URLs
+      vars:
+        _host: "SUBSTRING_INDEX(SUBSTRING_INDEX(url, '://', -1), '/', 1)"
+        _scheme: "SUBSTRING_INDEX(url, '://', 1)"
+      ansible.builtin.shell: |
+        set -o pipefail
+        oc exec -i -n {{ cifmw_backup_restore_namespace }} openstack-galera-0 -c galera -- \
+          mysql -uroot -p"${DB_PASSWORD}" -N <<'SQL'
+        UPDATE keystone.endpoint
+           SET url = CONCAT({{ _scheme }}, '://',
+                 SUBSTRING_INDEX({{ _host }}, '.', 1), '.',
+                 '{{ _cifmw_backup_restore_ingress_domain.stdout }}',
+                 SUBSTRING(url, LENGTH({{ _scheme }}) + 3 + LENGTH({{ _host }}) + 1))
+         WHERE interface = 'public'
+           AND {{ _host }} LIKE '%-public-{{ cifmw_backup_restore_namespace }}.%'
+           AND {{ _host }} NOT LIKE '%.{{ _cifmw_backup_restore_ingress_domain.stdout }}';
+        SELECT ROW_COUNT();
+        SQL
+      environment:
+        DB_PASSWORD: "{{ _cifmw_backup_restore_db_password.stdout }}"
+      register: _cifmw_backup_restore_endpoint_rewrite
+      changed_when: _cifmw_backup_restore_endpoint_rewrite.stdout_lines | last | int > 0
+
+    - name: Report the rewritten public endpoints
+      ansible.builtin.debug:
+        msg: >-
+          Rewrote {{ _cifmw_backup_restore_endpoint_rewrite.stdout_lines | last }}
+          public endpoints to the ingress domain
+          {{ _cifmw_backup_restore_ingress_domain.stdout }}.
+      when: _cifmw_backup_restore_endpoint_rewrite.stdout_lines | last | int > 0

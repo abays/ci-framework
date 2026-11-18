@@ -28,6 +28,20 @@
         hostvars[cifmw_sushy_emulator_hypervisor_target].ansible_user_id |
         default('zuul')
       }}
+    # "@<path>" entries of the hosted cluster handover extra vars. The
+    # handover playbook runs on controller-0, so its files have to be there
+    # too, and they keep their path: the handover still passes it to the
+    # scripts as "@<path>".
+    _hosted_cluster_handover_vars_files: >-
+      {{
+        (
+          (cifmw_hosted_cluster_handover_target_vars | default([])) +
+          (cifmw_hosted_cluster_handover_restore_vars | default([]))
+        ) |
+        select('match', '^@') |
+        map('regex_replace', '^@', '') |
+        unique | list
+      }}
   block:
     - name: Wait for controller-0 SSH to be ready
       ansible.builtin.wait_for_connection:
@@ -42,6 +56,21 @@
       loop:
         - parameters
         - artifacts
+
+    # The hosted cluster handover playbook runs on controller-0 and passes these
+    # files as "@<path>" to deploy-architecture.sh and post_deployment.sh, so
+    # copy them to the same path there. Entries that are not "@<path>", such as
+    # "cifmw_hosted_cluster_name=hcp-1", are extra vars and need no file.
+    - name: Push hosted cluster handover extra vars files
+      when:
+        - _hosted_cluster_handover_vars_files | length > 0
+      ansible.builtin.copy:
+        dest: "{{ item }}"
+        content: "{{ lookup('ansible.builtin.file', item, rstrip=false) }}"
+        mode: "0644"
+      loop: "{{ _hosted_cluster_handover_vars_files }}"
+      loop_control:
+        label: "{{ item }}"
 
     - name: Tweak dnf configuration
       become: true

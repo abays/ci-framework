@@ -33,7 +33,12 @@
       # an explicit sort, include order (and therefore which file's
       # variables win on conflicting keys) is filesystem-order dependent
       # rather than deterministic.
-      loop: "{{ _yaml_files.files | sort(attribute='path') }}"
+      loop: >-
+        {{
+          _yaml_files.files |
+          rejectattr('path', 'match', included_exclude_regex | default('^$')) |
+          sort(attribute='path')
+        }}
       loop_control:
         loop_var: _file_to_parse
       no_log: "{{ cifmw_helpers_no_log }}"

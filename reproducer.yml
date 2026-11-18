@@ -148,3 +148,21 @@
       delegate_to: controller-0
       ansible.builtin.command:
         cmd: "$HOME/post_deployment.sh {{ cifmw_post_deploy_args | default('') }}"
+
+    # The reproducer deploys one hosted cluster. With the handover enabled it
+    # also backs that cluster up, brings up the destination next to it and
+    # restores into it, so one run covers the whole flow. Run it after the post
+    # deployment: the backup reads the data plane and stops the cluster.
+    - name: Back up the hosted cluster and restore it into another one
+      when:
+        - cifmw_hosted_cluster_handover | default(false) | bool
+        - cifmw_deploy_architecture | default(false) | bool
+      vars:
+        # The handover runs on controller-0, where the reproducer just put
+        # deploy-architecture.sh and post_deployment.sh.
+        cifmw_hosted_cluster_handover_scripts_dir: "{{ cifmw_reproducer_controller_user_dir }}"
+      ansible.builtin.include_role:
+        name: hosted_cluster
+        tasks_from: handover.yml
+        apply:
+          delegate_to: controller-0

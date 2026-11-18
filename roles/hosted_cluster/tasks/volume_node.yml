@@ -1,0 +1,100 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+# A volume on node-local storage of the management cluster can only be
+# hot-plugged into the worker VM that runs on that node. Sets
+# _hosted_cluster_volume_node to that worker, or to "" when the volume is not
+# tied to a node. Needs _hosted_cluster_volume_pvc_name and
+# _hosted_cluster_volume_pvc_namespace; the claim is read from the cluster the
+# framework targets (the hosted cluster).
+- name: Read the volume of the claim
+  ansible.builtin.command:
+    cmd: >-
+      oc get pvc {{ _hosted_cluster_volume_pvc_name }}
+      -n {{ _hosted_cluster_volume_pvc_namespace }}
+      -o jsonpath='{.spec.volumeName}'
+  register: _hosted_cluster_volume_guest_pv
+  changed_when: false
+
+# The management cluster claim of a hosted volume has the name of the volume.
+- name: Read the management cluster claim of the volume
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ cifmw_hosted_cluster_management_kubeconfig }}"
+    api_version: v1
+    kind: PersistentVolumeClaim
+    namespace: "{{ cifmw_hosted_cluster_hosted_namespace }}"
+    name: "{{ _hosted_cluster_volume_guest_pv.stdout }}"
+  register: _hosted_cluster_volume_infra_pvc
+  when: _hosted_cluster_volume_guest_pv.stdout | length > 0
+
+- name: Require the management cluster claim of the volume
+  ansible.builtin.assert:
+    that:
+      - _hosted_cluster_volume_infra_pvc.resources | default([]) | length > 0
+    fail_msg: >-
+      No claim {{ _hosted_cluster_volume_guest_pv.stdout }} in
+      {{ cifmw_hosted_cluster_hosted_namespace }} of the management cluster.
+      Its worker VMs would be picked for the pod at random and the volume of
+      the claim could never be attached. Check that
+      cifmw_hosted_cluster_name matches the hosted cluster in use.
+  when: _hosted_cluster_volume_guest_pv.stdout | length > 0
+
+- name: Read the management cluster volume
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ cifmw_hosted_cluster_management_kubeconfig }}"
+    api_version: v1
+    kind: PersistentVolume
+    name: "{{ _hosted_cluster_volume_infra_pvc.resources[0].spec.volumeName }}"
+  register: _hosted_cluster_volume_infra_pv
+  when:
+    - _hosted_cluster_volume_infra_pvc.resources | default([]) | length > 0
+    - _hosted_cluster_volume_infra_pvc.resources[0].spec.volumeName | default('') | length > 0
+
+- name: List the hosted cluster VirtualMachineInstances
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ cifmw_hosted_cluster_management_kubeconfig }}"
+    api_version: kubevirt.io/v1
+    kind: VirtualMachineInstance
+    namespace: "{{ cifmw_hosted_cluster_hosted_namespace }}"
+  register: _hosted_cluster_volume_vmis
+
+- name: Resolve the worker that can use the volume
+  vars:
+    _terms: >-
+      {{
+        ((_hosted_cluster_volume_infra_pv.resources | default([])) | first | default({}))
+        .get('spec', {}).get('nodeAffinity', {}).get('required', {})
+        .get('nodeSelectorTerms', [])
+      }}
+    _volume_node: >-
+      {%- set _ns = namespace(node='') -%}
+      {%- for _term in _terms -%}
+        {%- for _expr in _term.get('matchExpressions', []) -%}
+          {%- if _ns.node == '' and _expr.get('values') -%}
+            {%- set _ns.node = _expr['values'][0] -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ _ns.node }}
+  ansible.builtin.set_fact:
+    _hosted_cluster_volume_node: >-
+      {{
+        (
+          _hosted_cluster_volume_vmis.resources |
+          selectattr('status.nodeName', 'equalto', _volume_node | trim) |
+          map(attribute='metadata.name') | list
+        ) | first | default('') if (_volume_node | trim | length > 0) else ''
+      }}

@@ -105,6 +105,12 @@ cifmw_hosted_cluster_lvms_disk_list: []
 # worker VMs are ever given a real secondary disk by some other means).
 cifmw_hosted_cluster_map_infra_storage_class: true
 
+# Management cluster VolumeSnapshotClass mapped into the guest cluster under
+# the same name via `--infra-volumesnapshot-class-mapping`, so OADP/CSI
+# snapshots work there. Empty picks the one whose driver matches the root
+# volume storage class provisioner. Only used with the storage class mapping.
+cifmw_hosted_cluster_volume_snapshot_class: ""
+
 # Empty release_image resolves to the management cluster's own version,
 # mirroring the ClusterVersion-derived default used by `hcp create cluster`.
 cifmw_hosted_cluster_release_image: ""
@@ -135,6 +141,48 @@ cifmw_hosted_cluster_artifacts_dir: "{{ cifmw_basedir }}/artifacts/hosted_cluste
 cifmw_hosted_cluster_wait_retries: 120
 cifmw_hosted_cluster_wait_delay: 10
 cifmw_hosted_cluster_render_only: false
+cifmw_hosted_cluster_trim_timeout: 300
+
+# The Insights runtime extractor DaemonSet uses about two cores per node of the
+# hosted cluster and serves only Red Hat's telemetry, so turn it off by default.
+cifmw_hosted_cluster_disable_insights_extractor: true
+
+# Deploy MinIO on the management cluster and save its S3 URL and credentials with
+# the saved target, so that the backups of every hosted cluster land in one bucket
+# that outlives them. Off by default because it adds a workload to the management
+# cluster.
+cifmw_hosted_cluster_deploy_minio: false
+
+# Chaining a backup of the current hosted cluster, the bring-up of another one and
+# a restore into it (tasks/handover.yml, playbooks/hosted_cluster_handover.yml).
+# Run it where deploy-architecture.sh and post_deployment.sh are, normally
+# controller-0. The lists hold the values of the -e options given to those scripts,
+# such as "@/home/zuul/hosted-hcp1.yaml" or "cifmw_hosted_cluster_name=hcp-1".
+# When the lists are also given to reproducer.yml, it copies the "@" files to
+# controller-0, so they do not have to be put there by hand.
+#
+# Set this to run the handover at the end of reproducer.yml, after
+# post_deployment.sh, so one reproducer run deploys the source cluster, backs it
+# up, brings up the destination and restores into it. Off by default: it adds
+# hours to a run, and the destination needs cifmw_hosted_cluster_handover_target_vars.
+cifmw_hosted_cluster_handover: false
+cifmw_hosted_cluster_handover_target_vars: []
+cifmw_hosted_cluster_handover_restore_vars: []
+# Take a backup of the current hosted cluster first. When false, set
+# cifmw_backup_restore_backup_timestamp to the backup to restore.
+cifmw_hosted_cluster_handover_backup: true
+# Create a test workload before the backup. The restore never creates one, and a
+# control plane only deployment such as a hosted cluster has no external network
+# for it, so the handover does not need it by default.
+cifmw_hosted_cluster_handover_create_workload: false
+# Where deploy-architecture.sh stops for the destination, before its control plane.
+cifmw_hosted_cluster_handover_stopper: pre_kustomize_stage_2
+# Restore the data plane too, and how long to wait for each stage of the control
+# plane. A first start pulls every image, which takes much longer than a restore
+# into a cluster that has them.
+cifmw_hosted_cluster_handover_restore_dataplane: false
+cifmw_hosted_cluster_handover_ready_timeout: 60m
+cifmw_hosted_cluster_handover_scripts_dir: "{{ ansible_user_dir }}"
 
 # The hcp CLI is served from a management cluster `apps.*` route, normally
 # behind a self-signed ingress certificate (the default unless a custom

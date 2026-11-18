@@ -1,0 +1,131 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+# On a hosted cluster with node-local storage a restored dump volume can only
+# be attached to the worker whose VM runs next to it. The pod of a GaleraRestore
+# is created once, when the CR is first reconciled, and cannot be pinned, so
+# create the CR while only that worker is schedulable. Needs `item`, the name of
+# the GaleraBackup.
+- name: Find the worker that can use the dump volume
+  vars:
+    _hosted_cluster_volume_pvc_name: "mysql-backup-{{ item }}"
+    _hosted_cluster_volume_pvc_namespace: "{{ cifmw_backup_restore_namespace }}"
+  ansible.builtin.include_role:
+    name: hosted_cluster
+    tasks_from: volume_node.yml
+
+- name: Render the GaleraRestore CR
+  ansible.builtin.template:
+    src: 06a-galerarestore.yaml.j2
+    dest: "{{ _cifmw_backup_restore_rendered_dir.path }}/06a-galerarestore-{{ item }}.yaml"
+    mode: "0644"
+  vars:
+    galerabackup_list: ["{{ item }}"]
+
+- name: Find where the GaleraRestore pod runs
+  ansible.builtin.command:
+    cmd: >-
+      oc get pod -l galerarestore/name={{ item }}
+      -n {{ cifmw_backup_restore_namespace }}
+      -o jsonpath='{.items[0].spec.nodeName}'
+  register: _cifmw_backup_restore_galera_pod_node
+  changed_when: false
+  failed_when: false
+
+# A fixed fact: a block condition is evaluated again for every task in the
+# block, including the always section, so it must not depend on what the block
+# changes.
+- name: Decide whether the GaleraRestore must be created elsewhere
+  ansible.builtin.set_fact:
+    _cifmw_backup_restore_galera_move: >-
+      {{
+        _hosted_cluster_volume_node | length > 0 and
+        _cifmw_backup_restore_galera_pod_node.stdout != _hosted_cluster_volume_node
+      }}
+
+- name: Apply the GaleraRestore CR
+  kubernetes.core.k8s:
+    src: "{{ _cifmw_backup_restore_rendered_dir.path }}/06a-galerarestore-{{ item }}.yaml"
+    state: present
+  when: not (_cifmw_backup_restore_galera_move | bool)
+
+- name: Create the GaleraRestore next to its dump volume
+  when: _cifmw_backup_restore_galera_move | bool
+  block:
+    - name: List the cluster nodes
+      ansible.builtin.command:
+        cmd: oc get nodes -o json
+      register: _cifmw_backup_restore_nodes
+      changed_when: false
+
+    - name: Keep the schedulable workers other than the one next to the volume
+      ansible.builtin.set_fact:
+        _cifmw_backup_restore_cordon_nodes: >-
+          {{
+            (_cifmw_backup_restore_nodes.stdout | from_json)['items'] |
+            rejectattr('spec.unschedulable', 'defined') |
+            map(attribute='metadata.name') |
+            reject('equalto', _hosted_cluster_volume_node) | list
+          }}
+
+    - name: Cordon the other workers
+      ansible.builtin.command:
+        cmd: "oc adm cordon {{ _cifmw_backup_restore_cordon_nodes | join(' ') }}"
+      when: _cifmw_backup_restore_cordon_nodes | length > 0
+      changed_when: true
+
+    - name: Delete a GaleraRestore that was placed elsewhere
+      kubernetes.core.k8s:
+        api_version: mariadb.openstack.org/v1beta1
+        kind: GaleraRestore
+        name: "{{ item }}"
+        namespace: "{{ cifmw_backup_restore_namespace }}"
+        state: absent
+        wait: true
+
+    - name: Wait for the old GaleraRestore pod to be gone
+      ansible.builtin.command:
+        cmd: >-
+          oc get pod -l galerarestore/name={{ item }}
+          -n {{ cifmw_backup_restore_namespace }} -o name
+      register: _cifmw_backup_restore_galera_old_pod
+      changed_when: false
+      until: _cifmw_backup_restore_galera_old_pod.stdout | length == 0
+      retries: 24
+      delay: 5
+
+    - name: Create the GaleraRestore CR
+      kubernetes.core.k8s:
+        src: "{{ _cifmw_backup_restore_rendered_dir.path }}/06a-galerarestore-{{ item }}.yaml"
+        state: present
+
+    - name: Wait for the GaleraRestore pod to be scheduled next to its dump volume
+      ansible.builtin.command:
+        cmd: >-
+          oc get pod -l galerarestore/name={{ item }}
+          -n {{ cifmw_backup_restore_namespace }}
+          -o jsonpath='{.items[0].spec.nodeName}'
+      register: _cifmw_backup_restore_galera_pod_placed
+      changed_when: false
+      until: _cifmw_backup_restore_galera_pod_placed.stdout == _hosted_cluster_volume_node
+      retries: 30
+      delay: 5
+  always:
+    - name: Uncordon the workers
+      ansible.builtin.command:
+        cmd: "oc adm uncordon {{ _cifmw_backup_restore_cordon_nodes | join(' ') }}"
+      when: _cifmw_backup_restore_cordon_nodes | default([]) | length > 0
+      changed_when: true

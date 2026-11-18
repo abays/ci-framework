@@ -36,12 +36,43 @@
     kind: Node
   register: _hosted_cluster_worker_nodes_info
 
+# The datacentre NIC does not stay in the guest's host network namespace:
+# the guest "datacentre" NetworkAttachmentDefinition that
+# ci_gen_kustomize_values renders from
+# cifmw_hosted_cluster_datacentre_interface is a host-device one, and the
+# dataplane's OVS pod claims the device. qemu-guest-agent only reports the
+# host namespace, so once the data plane has run, the VMI keeps that
+# attachment's MAC and multus status but loses its interfaceName. Fall back
+# to the device name the existing attachment was created with.
+- name: Look for the hosted cluster datacentre NetworkAttachmentDefinition
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ cifmw_hosted_cluster_artifacts_dir }}/kubeconfig-{{ cifmw_hosted_cluster_name }}"
+    api_version: k8s.cni.cncf.io/v1
+    kind: NetworkAttachmentDefinition
+  register: _hosted_cluster_datacentre_nads
+
+- name: Use its device as the datacentre interface name hint
+  vars:
+    _datacentre_nad: >-
+      {{
+        _hosted_cluster_datacentre_nads.resources | default([]) |
+        selectattr('metadata.name', 'equalto', 'datacentre') | first | default({})
+      }}
+  ansible.builtin.set_fact:
+    _hosted_cluster_datacentre_interface_hint: >-
+      {{
+        (_datacentre_nad.spec.config | default('{}', true) | from_json).device |
+        default('', true)
+      }}
+
 # KubeVirt only populates a VMI's secondary network interfaces in
 # status.interfaces once the in-guest qemu-guest-agent reports them back,
 # which can lag behind the hosted node going Ready -- so retry until every
 # VMI has reported an interface for each of cifmw_hosted_cluster_networks
 # instead of asserting on a single snapshot. Interfaces are named
-# "iface<N>_<namespace>-<network>" by KubeVirt, hence the suffix match.
+# "iface<N>_<namespace>-<network>" by KubeVirt, hence the suffix match. The
+# datacentre attachment only has to have a MAC (multus reached the VMI) plus
+# either a reported interfaceName or the hint above.
 - name: Gather hosted worker VirtualMachineInstances
   kubernetes.core.k8s_info:
     kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
@@ -54,20 +85,23 @@
   until: >-
     {%- set _ns = namespace(ready=(_hosted_cluster_worker_vmis.resources | length > 0)) -%}
     {%- for _vmi in _hosted_cluster_worker_vmis.resources -%}
+      {%- set _ifaces = (_vmi.status.interfaces | default([]) |
+            selectattr('name', 'defined')) | list -%}
       {%- for _net in cifmw_hosted_cluster_networks -%}
-        {%- set _matches = _vmi.status.interfaces | default([]) |
-              selectattr('name', 'defined') |
+        {%- set _matches = _ifaces |
               selectattr('name', 'search', '-' ~ _net ~ '$') |
               selectattr('ipAddress', 'defined') | list -%}
         {%- if _matches | length == 0 -%}
           {%- set _ns.ready = false -%}
         {%- endif -%}
       {%- endfor -%}
-      {%- set _datacentre = _vmi.status.interfaces | default([]) |
-            selectattr('name', 'defined') |
+      {%- set _datacentre = _ifaces |
             selectattr('name', 'search', '-datacentre$') |
-            selectattr('interfaceName', 'defined') | list -%}
-      {%- if _datacentre | length == 0 -%}
+            selectattr('mac', 'defined') | list -%}
+      {%- if _datacentre | length == 0 or
+            (_hosted_cluster_datacentre_interface_hint | length == 0 and
+             _datacentre | selectattr('interfaceName', 'defined') |
+             list | length == 0) -%}
         {%- set _ns.ready = false -%}
       {%- endif -%}
     {%- endfor -%}
@@ -130,7 +164,8 @@
     _hosted_cluster_datacentre_interfaces: >-
       {{
         _hosted_cluster_datacentre_interfaces | default([]) +
-        [_datacentre_iface.interfaceName]
+        [_datacentre_iface.interfaceName |
+         default(_hosted_cluster_datacentre_interface_hint, true)]
       }}
   loop: "{{ _hosted_cluster_worker_vmis.resources }}"
   loop_control:

@@ -1,0 +1,19 @@
+---
+# Back up the current KubeVirt hosted cluster, bring up another one next to it and
+# restore the backup into it. Run it on controller-0, from the ci-framework
+# checkout, where the reproducer leaves deploy-architecture.sh and
+# post_deployment.sh:
+#
+#   ansible-playbook -i localhost, -c local playbooks/hosted_cluster_handover.yml \
+#     -e '{"cifmw_hosted_cluster_handover_target_vars": ["@/home/zuul/hosted-hcp1.yaml"]}'
+#
+# See roles/hosted_cluster/README.md for the variables.
+
+- name: Hand a hosted cluster over to another one
+  hosts: "{{ cifmw_target_host | default('localhost') }}"
+  gather_facts: true
+  tasks:
+    - name: Back up, bring up the destination and restore
+      ansible.builtin.import_role:
+        name: hosted_cluster
+        tasks_from: handover.yml

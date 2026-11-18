@@ -114,3 +114,11 @@
           {% endraw %}
         dest: /tmp/included_dir/something
         mode: "0644"
+
+    - name: Create file that is excluded from include dir
+      ansible.builtin.copy:
+        content: |
+          ---
+          my_excluded_include_dir: excluded
+        dest: /tmp/included_dir/excluded.yml
+        mode: "0644"

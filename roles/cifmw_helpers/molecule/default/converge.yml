@@ -98,6 +98,7 @@
     - name: Check include dir
       vars:
         included_dir: /tmp/included_dir
+        included_exclude_regex: '.*/excluded\.yml$'
       ansible.builtin.include_role:
         name: cifmw_helpers
         tasks_from: include_dir.yml
@@ -109,3 +110,4 @@
           - "my_second_include_dir is defined and my_second_include_dir == 'test'"
           - my_fake_include_dir is not defined
           - my_fake_second_include_dir is not defined
+          - my_excluded_include_dir is not defined

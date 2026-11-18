@@ -64,12 +64,18 @@
     oc get backup {{ _pvc_backup_name }} -n {{ cifmw_backup_restore_oadp_namespace }} -o jsonpath='{.status.phase}'
   register: _pvc_backup_phase
   changed_when: false
+  retries: 20
+  delay: 10
+  until: _pvc_backup_phase.rc == 0
 
 - name: Verify resources backup exists
   ansible.builtin.shell: |
     oc get backup {{ _resources_backup_name }} -n {{ cifmw_backup_restore_oadp_namespace }} -o jsonpath='{.status.phase}'
   register: _resources_backup_phase
   changed_when: false
+  retries: 20
+  delay: 10
+  until: _resources_backup_phase.rc == 0
 
 - name: Fail if backups are not completed
   ansible.builtin.fail:
@@ -135,9 +141,79 @@
     - _backup_csv_version.stdout | default('') != ''
     - _installed_csv_version.stdout | default('') != _backup_csv_version.stdout
 
+# The CSV name is the same for different builds of the operator, but a restored
+# OpenStackVersion has to match the build exactly, so compare the build itself.
+- name: Get the operator build recorded in the backup
+  ansible.builtin.shell: |
+    oc get backup {{ _resources_backup_name }} -n {{ cifmw_backup_restore_oadp_namespace }} \
+      -o jsonpath='{.metadata.annotations.openstack\.org/operator-image}{"\n"}{.metadata.annotations.openstack\.org/release-version}'
+  register: _backup_operator_build
+  changed_when: false
+  failed_when: false
+
+- name: Get the installed operator build
+  ansible.builtin.shell: |
+    oc get deployment openstack-operator-controller-manager -n openstack-operators \
+      -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}{.spec.template.spec.containers[*].env[?(@.name=="OPENSTACK_RELEASE_VERSION")].value}'
+  register: _installed_operator_build
+  changed_when: false
+  failed_when: false
+
+- name: Compare the operator builds
+  vars:
+    _backup_build: "{{ (_backup_operator_build.stdout | default('')).split('\n') + ['', ''] }}"
+    _installed_build: "{{ (_installed_operator_build.stdout | default('')).split('\n') + ['', ''] }}"
+  ansible.builtin.set_fact:
+    _backup_operator_image_recorded: "{{ _backup_build[0] | trim }}"
+    _backup_release_recorded: "{{ _backup_build[1] | trim }}"
+    _installed_operator_image: "{{ _installed_build[0] | trim }}"
+    _installed_release: "{{ _installed_build[1] | trim }}"
+    _operator_build_mismatch: >-
+      {{
+        (
+          (_backup_build[0] | trim | length > 0) and (_installed_build[0] | trim | length > 0) and
+          (_backup_build[0] | trim) != (_installed_build[0] | trim)
+        ) or (
+          (_backup_build[1] | trim | length > 0) and (_installed_build[1] | trim | length > 0) and
+          (_backup_build[1] | trim) != (_installed_build[1] | trim)
+        )
+      }}
+
+- name: Fail if the installed operator is a different build than the backup
+  ansible.builtin.fail:
+    msg: |
+      The installed OpenStack operator is a different build than the one the
+      backup was taken with, so the OpenStackVersion in the backup is rejected.
+        Backup:    {{ _backup_operator_image_recorded | default('not recorded', true) }}
+                   release {{ _backup_release_recorded | default('not recorded', true) }}
+        Installed: {{ _installed_operator_image }}
+                   release {{ _installed_release }}
+      Install the operator build of the backup before restoring. The catalog
+      source image of the backup, which can be a moving tag, is:
+        oc get backup {{ _resources_backup_name }} -n {{ cifmw_backup_restore_oadp_namespace }} \
+          -o jsonpath='{.metadata.annotations.openstack\.org/catalog-source-image}'
+      Set cifmw_backup_restore_allow_operator_mismatch to true to restore anyway.
+  when:
+    - _operator_build_mismatch | bool
+    - not (cifmw_backup_restore_allow_operator_mismatch | bool)
+
+- name: Warn about restoring with a different operator build
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: restoring a backup taken with operator build
+      {{ _backup_release_recorded | default('unknown', true) }} into
+      {{ _installed_release | default('unknown', true) }}.
+  when:
+    - _operator_build_mismatch | bool
+    - cifmw_backup_restore_allow_operator_mismatch | bool
+
 # ========================================
 # Resource modifier ConfigMap
 # ========================================
+- name: Remap the LoadBalancer IPs to the destination pools
+  ansible.builtin.include_tasks: remap_lb_ips.yml
+  when: cifmw_backup_restore_remap_lb_ips | bool
+
 - name: Render resource modifier ConfigMap
   ansible.builtin.template:
     src: 00-resource-modifiers-configmap.yaml.j2
@@ -340,7 +416,16 @@
   kubernetes.core.k8s:
     src: "{{ _cifmw_backup_restore_rendered_dir.path }}/06a-galerarestore.yaml"
     state: present
-  when: _galerabackup_list | length > 0
+  when:
+    - _galerabackup_list | length > 0
+    - cifmw_hosted_cluster_management_kubeconfig is not defined
+
+- name: Apply the GaleraRestore CRs next to their dump volumes
+  ansible.builtin.include_tasks: galera_restore_place.yml
+  loop: "{{ _galerabackup_list }}"
+  when:
+    - _galerabackup_list | length > 0
+    - cifmw_hosted_cluster_management_kubeconfig is defined
 
 - name: Wait for GaleraRestore pods to be ready
   ansible.builtin.shell: |
@@ -373,6 +458,12 @@
   loop: "{{ _galerabackup_list }}"
   changed_when: true
   when: _galerabackup_list | length > 0
+
+- name: Point the restored public endpoints at this cluster
+  ansible.builtin.include_tasks: remap_public_endpoints.yml
+  when:
+    - cifmw_backup_restore_remap_public_endpoints | bool
+    - _galerabackup_list | length > 0
 
 - name: List GaleraRestore CRs kept for validation
   ansible.builtin.debug:
@@ -541,7 +632,7 @@
 # ovn-controller on dataplane nodes reconnects to populated OVN DBs,
 # preventing data plane outage from stale/empty databases.
 # Log mode does not change exit code for drift (Neutron logs drift as WARNING lines).
-# Repair runs if OVN file backup was skipped, or if log output contains WARNING drift.
+# Repair runs if no OVN file was restored, or if log mode fails or reports WARNING drift.
 # Ref: https://github.com/openstack-k8s-operators/dev-docs/blob/main/backup-restore/user-guide.md#step-10-verify-and-sync-neutron-to-ovn
 - name: Get Neutron deployment container names
   ansible.builtin.command:
@@ -593,6 +684,9 @@
         else '--config-file /usr/share/neutron/neutron-dist.conf --config-file /etc/neutron/neutron.conf'
       }}
 
+# Log mode needs the OVN databases to have been restored: against empty ones it
+# fails on the first router port Neutron knows about, so skip it without them.
+# When it runs, a failure is drift too, not a reason to stop.
 - name: Verify Neutron vs OVN (neutron-ovn-db-sync-util log mode)
   ansible.builtin.shell: |
     set -o pipefail
@@ -604,18 +698,19 @@
       --debug
   register: _neutron_ovn_sync_log
   changed_when: false
+  failed_when: false
+  when: _cifmw_backup_restore_ovn_files_present | default(false) | bool
 
 - name: Decide whether Neutron–OVN repair sync is required
   ansible.builtin.set_fact:
     _neutron_ovn_needs_repair: >-
       {{
         (not (cifmw_backup_restore_ovn_db | bool))
+        or (not (_cifmw_backup_restore_ovn_files_present | default(false) | bool))
+        or ((_neutron_ovn_sync_log.rc | default(0)) != 0)
         or (
-          (cifmw_backup_restore_ovn_db | bool)
-          and (
-            ((_neutron_ovn_sync_log.stdout | default('')) ~ (_neutron_ovn_sync_log.stderr | default('')))
-            | regex_search('(?i)\bWARNING\b') is not none
-          )
+          ((_neutron_ovn_sync_log.stdout | default('')) ~ (_neutron_ovn_sync_log.stderr | default('')))
+          | regex_search('(?i)\bWARNING\b') is not none
         )
       }}
 
@@ -626,6 +721,10 @@
       {{ 'running' if _neutron_ovn_needs_repair | bool else 'skipped' }}.
       {% if not (cifmw_backup_restore_ovn_db | bool) %}
       Reason: cifmw_backup_restore_ovn_db is false (no OVN NB/SB file backup; OVN must be repopulated from Neutron).
+      {% elif not (_cifmw_backup_restore_ovn_files_present | default(false) | bool) %}
+      Reason: no OVN database file was restored from the backup (OVN must be repopulated from Neutron).
+      {% elif (_neutron_ovn_sync_log.rc | default(0)) != 0 %}
+      Reason: log mode failed (the OVN databases do not match Neutron).
       {% elif _neutron_ovn_needs_repair | bool %}
       Reason: log-mode output contained WARNING lines (Neutron-reported drift vs OVN).
       {% else %}
@@ -674,72 +773,72 @@
       {{ 'completed' if _octavia_enabled.stdout == 'true' else 'skipped (Octavia not enabled)' }}.
 
 # ========================================
-# Step 12: Restore DataPlane (Order 60)
+# Step 12-13: Restore the DataPlane and deploy EDPM
 # ========================================
-- name: Render dataplane restore
-  ansible.builtin.template:
-    src: 07-restore-order-60-dataplane.yaml.j2
-    dest: "{{ _cifmw_backup_restore_rendered_dir.path }}/07-restore-order-60-dataplane.yaml"
-    mode: "0644"
-  vars:
-    resources_backup_name: "{{ _resources_backup_name }}"
-    restore_suffix: "{{ _restore_suffix }}"
+- name: Restore the data plane and deploy EDPM
+  when: cifmw_backup_restore_restore_dataplane | bool
+  block:
+    - name: Render dataplane restore
+      ansible.builtin.template:
+        src: 07-restore-order-60-dataplane.yaml.j2
+        dest: "{{ _cifmw_backup_restore_rendered_dir.path }}/07-restore-order-60-dataplane.yaml"
+        mode: "0644"
+      vars:
+        resources_backup_name: "{{ _resources_backup_name }}"
+        restore_suffix: "{{ _restore_suffix }}"
 
-- name: Create dataplane restore
-  kubernetes.core.k8s:
-    src: "{{ _cifmw_backup_restore_rendered_dir.path }}/07-restore-order-60-dataplane.yaml"
-    state: present
+    - name: Create dataplane restore
+      kubernetes.core.k8s:
+        src: "{{ _cifmw_backup_restore_rendered_dir.path }}/07-restore-order-60-dataplane.yaml"
+        state: present
 
-- name: Wait for dataplane restore
-  ansible.builtin.include_tasks: wait_for_restore.yml
-  vars:
-    _restore_name: "openstack-restore-60-dataplane-{{ _restore_suffix }}"
-    _step_name: "Step 12 (DataPlane restore)"
+    - name: Wait for dataplane restore
+      ansible.builtin.include_tasks: wait_for_restore.yml
+      vars:
+        _restore_name: "openstack-restore-60-dataplane-{{ _restore_suffix }}"
+        _step_name: "Step 12 (DataPlane restore)"
 
-# ========================================
-# Step 13: EDPM Deployment
-# ========================================
-- name: Get DataPlaneNodeSet names
-  ansible.builtin.shell: |
-    oc get openstackdataplanenodeset -n {{ cifmw_backup_restore_namespace }} -o jsonpath='{.items[*].metadata.name}'
-  register: _nodeset_names
-  changed_when: false
+    - name: Get DataPlaneNodeSet names
+      ansible.builtin.shell: |
+        oc get openstackdataplanenodeset -n {{ cifmw_backup_restore_namespace }} -o jsonpath='{.items[*].metadata.name}'
+      register: _nodeset_names
+      changed_when: false
 
-- name: Set nodeset list
-  ansible.builtin.set_fact:
-    _nodeset_names_list: "{{ _nodeset_names.stdout.split() }}"
-  when: _nodeset_names.stdout != ""
+    - name: Set nodeset list
+      ansible.builtin.set_fact:
+        _nodeset_names_list: "{{ _nodeset_names.stdout.split() }}"
+      when: _nodeset_names.stdout != ""
 
-- name: Render EDPM deployment CR
-  ansible.builtin.template:
-    src: 08-edpm-deployment.yaml.j2
-    dest: "{{ _cifmw_backup_restore_rendered_dir.path }}/08-edpm-deployment.yaml"
-    mode: "0644"
-  vars:
-    nodeset_names_list: "{{ _nodeset_names_list }}"
-    restore_suffix: "{{ _restore_suffix }}"
-  when: _nodeset_names.stdout != ""
+    - name: Render EDPM deployment CR
+      ansible.builtin.template:
+        src: 08-edpm-deployment.yaml.j2
+        dest: "{{ _cifmw_backup_restore_rendered_dir.path }}/08-edpm-deployment.yaml"
+        mode: "0644"
+      vars:
+        nodeset_names_list: "{{ _nodeset_names_list }}"
+        restore_suffix: "{{ _restore_suffix }}"
+      when: _nodeset_names.stdout != ""
 
-- name: Create EDPM deployment
-  kubernetes.core.k8s:
-    src: "{{ _cifmw_backup_restore_rendered_dir.path }}/08-edpm-deployment.yaml"
-    state: present
-  when: _nodeset_names.stdout != ""
+    - name: Create EDPM deployment
+      kubernetes.core.k8s:
+        src: "{{ _cifmw_backup_restore_rendered_dir.path }}/08-edpm-deployment.yaml"
+        state: present
+      when: _nodeset_names.stdout != ""
 
-- name: Print EDPM deployment status
-  ansible.builtin.debug:
-    msg: "Created EDPM deployment: edpm-deployment-post-restore-{{ _restore_suffix }}"
-  when: _nodeset_names.stdout != ""
+    - name: Print EDPM deployment status
+      ansible.builtin.debug:
+        msg: "Created EDPM deployment: edpm-deployment-post-restore-{{ _restore_suffix }}"
+      when: _nodeset_names.stdout != ""
 
-- name: Wait for EDPM deployment to complete
-  ansible.builtin.command:
-    cmd: >-
-      oc wait OpenStackDataPlaneDeployment
-      edpm-deployment-post-restore-{{ _restore_suffix }}
-      --namespace={{ cifmw_backup_restore_namespace }}
-      --for=condition=Ready
-      --timeout={{ cifmw_backup_restore_edpm_deploy_timeout }}
-  when: _nodeset_names.stdout != ""
+    - name: Wait for EDPM deployment to complete
+      ansible.builtin.command:
+        cmd: >-
+          oc wait OpenStackDataPlaneDeployment
+          edpm-deployment-post-restore-{{ _restore_suffix }}
+          --namespace={{ cifmw_backup_restore_namespace }}
+          --for=condition=Ready
+          --timeout={{ cifmw_backup_restore_edpm_deploy_timeout }}
+      when: _nodeset_names.stdout != ""
 
 # ========================================
 # Cleanup and Summary

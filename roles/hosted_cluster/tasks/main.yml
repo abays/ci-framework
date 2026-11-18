@@ -31,6 +31,10 @@
       MetalLB address range for the hosted cluster's KubeAPI.
   when: not cifmw_hosted_cluster_render_only | bool
 
+- name: Validate the targeted cluster
+  when: not cifmw_hosted_cluster_render_only | bool
+  ansible.builtin.include_tasks: validate_target.yml
+
 - name: Create hosted cluster artifacts directory
   ansible.builtin.file:
     path: "{{ cifmw_hosted_cluster_artifacts_dir }}"
@@ -49,8 +53,15 @@
     - name: Prepare management cluster networking for the hosted cluster
       ansible.builtin.include_tasks: management_network.yml
 
+    - name: Apply the hosted cluster network ranges
+      ansible.builtin.include_tasks: network_ranges.yml
+
     - name: Create the KubeVirt hosted cluster
       ansible.builtin.include_tasks: cluster.yml
+
+    - name: Deploy MinIO on the management cluster
+      ansible.builtin.include_tasks: minio.yml
+      when: cifmw_hosted_cluster_deploy_minio | bool
 
     - name: Prepare the hosted cluster for RHOSO
       ansible.builtin.include_tasks: hosted_setup.yml

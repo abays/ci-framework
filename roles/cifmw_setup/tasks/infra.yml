@@ -1,7 +1,16 @@
 ---
+# A hosted cluster deployment works on the management cluster, so skip the
+# retarget a previous hosted cluster left behind: it would point the login and
+# the hosted_cluster role at that cluster instead.
 - name: Load parameters files
   vars:
     included_dir: "{{ cifmw_basedir }}/artifacts/parameters"
+    included_exclude_regex: >-
+      {{
+        '.*/zz-hosted-cluster-params\.yml$'
+        if (cifmw_deploy_hosted_cluster | default(false) | bool)
+        else '^$'
+      }}
   ansible.builtin.include_role:
     name: cifmw_helpers
     tasks_from: include_dir.yml

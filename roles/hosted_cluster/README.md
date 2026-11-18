@@ -40,6 +40,12 @@ is combined with matters:
   today -- verify the scenario you pick before enabling
   `cifmw_deploy_hosted_cluster`.
 
+With the storage class mapping on (the default), the RHOSO control plane
+PVCs in the hosted cluster use the `local-storage` class, which has no
+provisioner and no CSI snapshots, not the mapped class. The mapped class is
+used only by PVCs that name it or take the default. This affects backup and
+restore; see the storage requirements in the `cifmw_backup_restore` README.
+
 ## Prerequisites
 
 * A management OCP cluster able to run OpenShift Virtualization (bare metal
@@ -119,7 +125,10 @@ is combined with matters:
    `Ready`.
 4. Enables global IP forwarding on the hosted cluster's network, the one
    setting genuinely specific to a KubeVirt hosted control plane that the
-   generic RHOSO flow does not configure.
+   generic RHOSO flow does not configure. With the storage class mapping on,
+   it also makes the mapped storage class the default in the hosted cluster
+   when it has none, as LVMS does in the non-hosted flow, so PVCs without a
+   `storageClassName` (MinIO, `GaleraBackup`) bind.
 5. Discovers each hosted worker's real interface names: reads the
    deterministic MAC and IP HyperShift/KubeVirt/whereabouts assigned to each
    isolated-network NIC from its `VirtualMachineInstance`, adds the node to
@@ -134,7 +143,12 @@ is combined with matters:
    merged into the same global `cifmw_networking_env_definition` used
    everywhere else. The unnumbered datacentre NIC is discovered separately
    and persisted as `cifmw_hosted_cluster_datacentre_interface` for the
-   generated guest NAD and OVN NIC mapping.
+   generated guest NAD and OVN NIC mapping. The data plane hands that NIC to
+   its OVS pod once it runs, which removes it from the guest's host network
+   namespace and therefore from what qemu-guest-agent reports; the role then
+   reuses the `device` of the existing guest `datacentre`
+   NetworkAttachmentDefinition instead, so re-running against a deployed
+   cluster still resolves the same name.
 6. Points `cifmw_openshift_kubeconfig` at the hosted cluster, mirroring
    the override pattern used by the `hive` role, so every later
    `cifmw_setup` phase (`deploy_architecture.yml`, `deploy_edpm.yml`)
@@ -177,7 +191,7 @@ the OpenStack init CR it generates.
 | `cifmw_hosted_cluster_management_node_selector` | `{node-role.kubernetes.io/master: ""}` | Node selector for the isolated-networks `NodeNetworkConfigurationPolicy`. |
 | `cifmw_hosted_cluster_nmstate_channel` | `stable` | NMState Operator subscription channel. |
 | `cifmw_hosted_cluster_worker_group` | `hosted_cluster_workers` | networking_mapper group-template / inventory group name for the hosted worker nodes. |
-| `cifmw_hosted_cluster_worker_net_range_start` / `_length` | `200` / `10` | IP range reserved for hosted workers within each isolated network, kept clear of the `ocps`/`ocp_workers`/`computes` ranges. |
+| `cifmw_hosted_cluster_worker_net_range_start` / `_length` | `200` / `10` | IP range the hosted worker VM NICs draw from within each isolated network (the management cluster NADs use it) and the `networking_mapper` range for the worker group. Keep it clear of the `ocps`/`ocp_workers`/`computes` ranges and of the networks' multus range, which the hosted cluster's own pods use: sharing it can give a pod an address a worker NIC already holds. |
 | `cifmw_hosted_cluster_ssh_user` | `core` | SSH user on the hosted worker VMs. |
 | `cifmw_hosted_cluster_ssh_public_key` / `_ssh_private_key` | `~/.ssh/id_cifw{.pub,}` | Automation keypair passed to `hcp create cluster kubevirt --ssh-key` and used to gather facts from the hosted workers. |
 | `cifmw_hosted_cluster_worker_count` | `3` | NodePool replicas (KubeVirt VM workers). |
@@ -188,6 +202,7 @@ the OpenStack init CR it generates.
 | `cifmw_hosted_cluster_etcd_storage_class` | empty | Existing RWO storage class for hosted etcd; empty installs `ci_lvms_storage`. |
 | `cifmw_hosted_cluster_lvms_disk_list` | `[]` | Block devices on the **management cluster's** OCP nodes for `ci_lvms_storage`, used only when the two storage class variables above are empty. Separate from the global `cifmw_lvms_disk_list`. |
 | `cifmw_hosted_cluster_map_infra_storage_class` | `true` | Maps the management cluster's resolved root-volume storage class into the guest cluster under the same name via `hcp create cluster kubevirt --infra-storage-class-mapping`, and makes the generic storage-class-selection steps in `deploy_architecture.yml` / `deploy_edpm.yml` / `ci_gen_kustomize_values` / `test_operator` skip the `cifmw_use_lvms` LVMS branch for the guest cluster -- the guest's KubeVirt worker VMs have no secondary data disk for a second, real LVMS install to use. Set `false` to restore the old behavior. |
+| `cifmw_hosted_cluster_volume_snapshot_class` | empty | Management cluster `VolumeSnapshotClass` mapped into the guest cluster under the same name via `--infra-volumesnapshot-class-mapping`, so CSI snapshots (and OADP backups) work there. Empty selects the class whose driver matches the root volume storage class provisioner; a warning is shown if none exists. Only used when `cifmw_hosted_cluster_map_infra_storage_class` is true. |
 | `cifmw_hosted_cluster_release_image` | empty | Hosted cluster release image; empty resolves to the management cluster's own version. |
 | `cifmw_hosted_cluster_cnv_channel` | `stable` | OpenShift Virtualization subscription channel. |
 | `cifmw_hosted_cluster_mce_channel` | `stable-2.17` | MCE subscription channel. No generic "stable" meta-channel exists -- verify this matches your OpenShift release against the MCE Support Matrix on access.redhat.com; `stable-2.17` is current for OpenShift 4.20-4.22. |
@@ -198,6 +213,16 @@ the OpenStack init CR it generates.
 | `cifmw_hosted_cluster_wait_retries` | `120` | Poll attempts for cluster resources. |
 | `cifmw_hosted_cluster_wait_delay` | `10` | Seconds between polls. |
 | `cifmw_hosted_cluster_render_only` | `false` | Render manifests without a cluster, for Molecule. |
+| `cifmw_hosted_cluster_trim_timeout` | `300` | Seconds allowed for `fstrim` on each worker in `tasks/trim.yml`. |
+| `cifmw_hosted_cluster_disable_insights_extractor` | `true` | Create the `insights-config` ConfigMap that turns off the Insights runtime extractor in the hosted cluster. It uses about two cores per node and serves only Red Hat's telemetry. An `insights-config` that already exists is left alone. |
+| `cifmw_hosted_cluster_deploy_minio` | `false` | Deploy MinIO on the management cluster and save its S3 URL and credentials in `zz-hosted-cluster-params.yml`, so backups of every hosted cluster land in one bucket that outlives them and the backup and restore flows find it without extra variables. |
+| `cifmw_hosted_cluster_handover_target_vars` / `_restore_vars` | `[]` | Values of the `-e` options for the destination bring-up and for the restore in the handover below, for example `@/home/zuul/hosted-hcp1.yaml`. The reproducer copies the `@` files to controller-0, next to `deploy-architecture.sh` and `post_deployment.sh`, so they do not have to be there beforehand. |
+| `cifmw_hosted_cluster_handover_backup` | `true` | Take a backup of the current hosted cluster first. When `false`, set `cifmw_backup_restore_backup_timestamp`. |
+| `cifmw_hosted_cluster_handover_create_workload` | `false` | Create the `cifmw_backup_restore` test workload before the backup. The restore never creates one, and a control plane only deployment has no external network for it. |
+| `cifmw_hosted_cluster_handover_stopper` | `pre_kustomize_stage_2` | Where `deploy-architecture.sh` stops for the destination, before its control plane. Depends on the architecture. |
+| `cifmw_hosted_cluster_handover_restore_dataplane` | `false` | Restore the data plane too. |
+| `cifmw_hosted_cluster_handover_ready_timeout` | `60m` | How long the restore waits for the control plane infrastructure and the control plane. |
+| `cifmw_hosted_cluster_handover_scripts_dir` | `{{ ansible_user_dir }}` | Where `deploy-architecture.sh` and `post_deployment.sh` are. |
 | `cifmw_hosted_cluster_cli_validate_certs` | `false` | Validate TLS when downloading the `hcp` CLI from the management cluster's `apps.*` route. Defaults to `false` because that route normally sits behind a self-signed ingress certificate. |
 
 ## Enable the role
@@ -221,12 +246,138 @@ cifmw_edpm_deploy_baremetal: false
 The hosted kubeconfig is saved at
 `{{ cifmw_hosted_cluster_artifacts_dir }}/kubeconfig-{{ cifmw_hosted_cluster_name }}`.
 
+## Multiple hosted clusters on one management cluster
+
+Several hosted clusters can share one management cluster, for example two
+independently versioned RHOSO control planes. Run the role once per hosted
+cluster, each as its own environment:
+
+* Use a different `cifmw_hosted_cluster_name`,
+  `cifmw_hosted_cluster_kubeapi_address_pool` and
+  `cifmw_hosted_cluster_worker_net_range_start` for each hosted cluster. Set
+  a per-cluster `cifmw_hosted_cluster_release_image` to version them
+  independently.
+* A run's retarget persists in two places: cacheable facts (cleared by
+  `--flush-cache`, which the reproducer's `deploy-architecture.sh` always
+  passes) and `artifacts/parameters/zz-hosted-cluster-params.yml`, which
+  `cifmw_setup` loads at the start of every phase. The infra phase does not
+  load that file when `cifmw_deploy_hosted_cluster` is true, so it always logs
+  in to the management cluster, and a new run replaces the file once the
+  hosted cluster is ready. Later phases target the hosted cluster of the
+  latest infra run. Do **not** pass `-e cifmw_openshift_kubeconfig=...`: extra
+  vars outrank the role's `set_fact` retarget, so the later phases would
+  target the management cluster instead of the new hosted cluster. The role
+  fails early if `cifmw_openshift_kubeconfig` still points at a hosted
+  cluster. When running the playbooks directly, a separate `cifmw_basedir` and
+  `ANSIBLE_FACT_CACHING_CONNECTION` per cluster also keeps runs apart.
+* Every run must use the same `cifmw_hosted_cluster_management_interface` and
+  isolated network VLAN IDs. OpenShift Virtualization, MCE, MetalLB,
+  NMState, and the `hosted-cluster-isolated-networks`
+  `NodeNetworkConfigurationPolicy` with its Linux bridges are shared, and the
+  run fails if an existing policy defines different interfaces. Separation
+  between clusters comes from IP ranges, not L2: give each run's
+  `cifmw_networking_definition` different `multus`/MetalLB ranges for the
+  isolated networks, and a different `cifmw_hosted_cluster_worker_net_range_start`.
+  The role resolves the `multus`, `metallb` and `netconfig` ranges of the
+  isolated networks from the raw networking definition plus any
+  `cifmw_networking_mapper_definition_patch_*` variables on every run, merges
+  them into the Networking Environment Definition and saves it. Because the
+  patch lists replace the default ranges, a run without a patch restores the
+  defaults. Hosted cluster network resources, such as NADs, MetalLB pools and the
+  NetConfig, that were created earlier keep their old ranges until the
+  `network-configuration` stage runs again.
+* Everything else is per cluster and named after
+  `cifmw_hosted_cluster_name`: the `HostedCluster`, the `clusters-<name>`
+  namespace and its NADs, and the KubeAPI MetalLB pool. MetalLB rejects
+  overlapping address pools, which catches a repeated KubeAPI range.
+
+The worker VM disks are thin volumes on the management cluster's storage pool,
+and blocks the guest frees stay allocated there until a TRIM reaches them.
+`tasks/trim.yml` runs `fstrim` on every worker through `oc debug node`, which
+needs the hosted cluster API and a tools image the workers can pull. The
+`cifmw_backup_restore` end-to-end flow runs it first for hosted clusters
+(`cifmw_backup_restore_trim_hosted_cluster`), and a node that cannot be trimmed
+is reported without failing the run.
+
+Hosted clusters add CPU load on the management cluster's nodes, and every
+worker VM's vCPUs count against the hypervisor. When a source cluster has been
+backed up and only the destination is needed, the `cifmw_backup_restore` role
+halts the source cluster's worker VMs after a backup-only run (see
+`cifmw_backup_restore_stop_hosted_cluster`) using `tasks/stop.yml`. That file
+reads `cifmw_hosted_cluster_management_kubeconfig`, which `retarget.yml` saves
+next to the hosted cluster kubeconfig. The VM disks are kept. To start the
+cluster again, set `spec.runStrategy` of each `VirtualMachine` in
+`clusters-<name>` back to `Always` (or `virtctl start`). The services in it
+come back from a full outage, so a Galera cluster may need recovery.
+
+## Handing a hosted cluster over to another one
+
+`roles/hosted_cluster/tasks/handover.yml` chains the whole flow on controller-0,
+where the reproducer leaves `deploy-architecture.sh` and `post_deployment.sh`:
+
+1. It requires `cifmw_hosted_cluster_handover_target_vars`, then takes a backup
+   of the current hosted cluster (`post_deployment.sh --tags backup-restore`),
+   which stops that cluster afterwards, and reads the backup's timestamp from the
+   run's output.
+2. It brings up the destination with `deploy-architecture.sh`, forwarding
+   `hypervisor` when it is set. The destination is created on the management
+   cluster even though the source run saved its own kubeconfig for later
+   phases: `cifmw_setup`'s infra phase skips that saved target when it deploys
+   a hosted cluster, and the destination saves its own when it retargets. The
+   run must end on `cifmw_deploy_architecture_stopper`; any other outcome,
+   including a clean exit, fails before anything is restored.
+3. It restores the backup into the destination with the S3 settings saved with the
+   target, a read-only backup location and a control plane only restore.
+
+Neither run has a terminal to answer prompts, so the tasks acknowledge the
+`cifmw_backup_restore` stage pauses with `cifmw_backup_restore_auto_ack=true`; a
+pause that cannot read stdin never returns.
+
+Run the handover on its own with `playbooks/hosted_cluster_handover.yml`:
+
+```
+ansible-playbook -i localhost, -c local playbooks/hosted_cluster_handover.yml \
+  -e '{"cifmw_hosted_cluster_handover_target_vars": ["@/home/zuul/hosted-hcp1.yaml"]}'
+```
+
+Or make it the last stage of a reproducer run, so one `reproducer.yml` invocation
+deploys the source cluster, backs it up, brings up the destination and restores
+into it. Set `cifmw_hosted_cluster_handover: true` and the target variables next
+to the rest of the hosted cluster settings, for example:
+
+```yaml
+cifmw_hosted_cluster_handover: true
+cifmw_hosted_cluster_handover_target_vars:
+  - "@/home/zuul/hosted-hcp1.yaml"
+```
+
+The reproducer copies the files those entries reference with `@` to the same
+absolute path on controller-0. Without that, they would have to be copied there
+by hand before the handover runs.
+
+The backup needs a running source cluster, so the stage runs after
+`post_deployment.sh`: a reproducer run provides that, the stage never restarts a
+cluster that was already stopped.
+
+Deploy MinIO with `cifmw_hosted_cluster_deploy_minio` when the first cluster is
+built, so the S3 settings exist. Each step is a full `ansible-playbook` run, so the
+whole flow takes hours: roughly ten minutes for the backup, an hour for the
+destination bring-up and an hour for the restore, on top of the deploy. A job that
+runs it needs its timeout raised accordingly.
+
+`retarget.yml` saves the destination's name next to its kubeconfig in
+`zz-hosted-cluster-params.yml`. Later runs derive the namespace of its worker VMs
+from that name to find the management cluster claim of each restored dump volume.
+Without it they fall back to the name of the first cluster and read its claims,
+find none and place the database restore pods at random.
+
 ## Iterating / cleanup
 
 `cleanup-hosted-cluster.yml` (repo root) tears down just the hosted
 control plane -- the `HostedCluster`, its `clusters-<name>` control plane
 namespace (and the trunk NAD it owns), and the KubeAPI MetalLB pool/
-advertisement -- without touching the management cluster or the operators
+advertisement -- without touching the management cluster, other hosted
+clusters, the shared isolated-networks policy and bridges, or the operators
 (OpenShift Virtualization, MCE, MetalLB) and storage class this role
 installed on it. This makes it cheap to iterate: run it, then re-run your
 normal deploy to recreate the hosted cluster from scratch.

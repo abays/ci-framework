@@ -391,6 +391,10 @@ it parse all yaml files available in the directory.
           {{ noop_helper_var }}
 ```
 
+Set `included_exclude_regex` to skip the files whose full path matches the
+regular expression (matched from the start of the path), for example
+`'.*/zz-hosted-cluster-params\.yml$'`. By default no file is skipped.
+
 ## Test project helpers
 
 ### Start CRC

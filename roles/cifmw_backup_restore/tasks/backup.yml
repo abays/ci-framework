@@ -134,11 +134,23 @@
   changed_when: false
   failed_when: false
 
+# Builds of the operator can share one CSV name, so also record the release
+# version the operator offers, which is specific to a build.
+- name: Collect operator release version
+  ansible.builtin.shell: |
+    oc get deployment openstack-operator-controller-manager \
+      -n openstack-operators \
+      -o jsonpath='{.spec.template.spec.containers[*].env[?(@.name=="OPENSTACK_RELEASE_VERSION")].value}'
+  register: _operator_release_version
+  changed_when: false
+  failed_when: false
+
 - name: Set operator version facts
   ansible.builtin.set_fact:
     _backup_csv_version: "{{ _operator_csv_version.stdout }}"
     _backup_catalog_image: "{{ _operator_catalog_image.stdout | default('unknown') }}"
     _backup_operator_image: "{{ _operator_image.stdout | default('unknown') }}"
+    _backup_release_version: "{{ _operator_release_version.stdout | default('unknown', true) }}"
 
 - name: Display operator version information
   ansible.builtin.debug:
@@ -146,6 +158,7 @@
       - "CSV version:      {{ _backup_csv_version }}"
       - "Catalog image:    {{ _backup_catalog_image }}"
       - "Operator image:   {{ _backup_operator_image }}"
+      - "Release version:  {{ _backup_release_version }}"
 
 - name: Create temp directory for rendered templates
   ansible.builtin.tempfile:
@@ -178,13 +191,23 @@
       first to create GaleraBackup CRs.
   when: _galera_backup_cronjobs.stdout == ""
 
+- name: Pin the dump jobs and data movers to one worker
+  when: >-
+    (cifmw_backup_restore_data_node | default('', true) | length > 0) or
+    (cifmw_deploy_hosted_cluster | default(false) | bool)
+  ansible.builtin.include_tasks: pin_data_node.yml
+
 - name: Trigger Galera backup jobs
+  vars:
+    _job_node_jq: >-
+      {{ '.spec.template.spec.nodeSelector = {"kubernetes.io/hostname":"' ~ _cifmw_backup_restore_data_node ~ '"} | '
+         if _cifmw_backup_restore_data_node | default('') | length > 0 else '' }}
   ansible.builtin.shell: |
     set -o pipefail
     BACKUP_JOB_NAME="{{ item }}-{{ cifmw_backup_restore_backup_name_suffix }}"
     oc -n {{ cifmw_backup_restore_namespace }} create job --from=cronjob/{{ item }} ${BACKUP_JOB_NAME} \
       --dry-run=client -o json | \
-      jq '.spec.template.spec.containers[0].env += [{"name":"BACKUP_TIMESTAMP","value":"{{ cifmw_backup_restore_backup_name_suffix }}"}]' | \
+      jq '{{ _job_node_jq }}.spec.template.spec.containers[0].env += [{"name":"BACKUP_TIMESTAMP","value":"{{ cifmw_backup_restore_backup_name_suffix }}"}]' | \
       oc -n {{ cifmw_backup_restore_namespace }} create -f -
     echo ${BACKUP_JOB_NAME}
   loop: "{{ _galera_backup_cronjobs.stdout.split() }}"
@@ -198,6 +221,22 @@
   loop: "{{ _galera_backup_jobs.results }}"
   changed_when: false
   when: _galera_backup_cronjobs.stdout != ""
+
+- name: Record the node on the dump PVCs
+  when: _cifmw_backup_restore_data_node | default('') | length > 0
+  kubernetes.core.k8s:
+    state: patched
+    definition:
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: "{{ item }}"
+        namespace: "{{ cifmw_backup_restore_namespace }}"
+        annotations:
+          cifmw.openstack.org/data-node: "{{ _cifmw_backup_restore_data_node }}"
+  loop: >-
+    {{ (_data_node_pvcs | default({'resources': []})).resources |
+       map(attribute='metadata.name') | select('match', '^mysql-backup-') | list }}
 
 # ========================================
 # Step 2: OVN database backup (label PVCs; ovsdb-client backup)

@@ -1,0 +1,127 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+# Back up the current hosted cluster, bring up another one next to it and restore
+# the backup into it, by running the scripts the reproducer leaves on
+# controller-0. Each is a full ansible-playbook run of its own, and the backup run
+# stops the cluster it backed up, so this takes a while.
+#
+# Neither run can answer prompts: they are started from a task, without a
+# terminal. cifmw_backup_restore pauses before its backup and restore stages
+# unless cifmw_backup_restore_auto_ack is set, and a pause that cannot read
+# stdin never returns, so acknowledge them here.
+
+# Check this before the backup: it takes about ten minutes and stops the
+# cluster it backs up, and the destination cannot be brought up without a target.
+- name: Require the variables that describe the destination hosted cluster
+  ansible.builtin.assert:
+    that: cifmw_hosted_cluster_handover_target_vars | length > 0
+    fail_msg: >-
+      cifmw_hosted_cluster_handover_target_vars is empty, so there is no
+      destination to restore into. Point it at the parameter file of the
+      destination hosted cluster, for example
+      ["@/home/zuul/hosted-hcp1.yaml"].
+
+- name: Take a backup of the current hosted cluster
+  when: cifmw_hosted_cluster_handover_backup | bool
+  block:
+    - name: Run the backup
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [cifmw_hosted_cluster_handover_scripts_dir ~ '/post_deployment.sh',
+             '--tags', 'backup-restore'] +
+            ['-e', 'cifmw_run_backup_restore_test=true',
+             '-e', 'cifmw_backup_restore_run_backup=true',
+             '-e', 'cifmw_backup_restore_run_cleanup=false',
+             '-e', 'cifmw_backup_restore_run_restore=false',
+             '-e', 'cifmw_backup_restore_auto_ack=true',
+             '-e', 'cifmw_backup_restore_create_workload=' ~
+                   (cifmw_hosted_cluster_handover_create_workload | bool | lower)]
+          }}
+      register: _hosted_cluster_handover_backup_run
+      changed_when: true
+
+    - name: Read the timestamp of the backup
+      ansible.builtin.set_fact:
+        _hosted_cluster_handover_timestamp: >-
+          {{
+            _hosted_cluster_handover_backup_run.stdout |
+            regex_search('Backup completed with timestamp: ([0-9]{8}-[0-9]{6})', '\1') |
+            first | default('')
+          }}
+
+- name: Use the backup given by cifmw_backup_restore_backup_timestamp
+  when: not (cifmw_hosted_cluster_handover_backup | bool)
+  ansible.builtin.set_fact:
+    _hosted_cluster_handover_timestamp: "{{ cifmw_backup_restore_backup_timestamp | default('') }}"
+
+- name: Require the timestamp of a backup
+  ansible.builtin.assert:
+    that: _hosted_cluster_handover_timestamp | length > 0
+    fail_msg: >-
+      No backup to restore: the backup run did not report a timestamp, or
+      cifmw_backup_restore_backup_timestamp is not set.
+
+# deploy-architecture.sh loads artifacts/parameters/*.yml, and the source run
+# saved its own kubeconfig there. cifmw_setup's infra phase skips that file when
+# it deploys a hosted cluster, so the destination is created on the management
+# cluster and retargets afterwards. Run it from the same place the source ran.
+- name: Bring up the destination hosted cluster
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [cifmw_hosted_cluster_handover_scripts_dir ~ '/deploy-architecture.sh'] +
+        (['-e'] | product(cifmw_hosted_cluster_handover_target_vars) | flatten | list) +
+        ['-e', 'cifmw_deploy_architecture_stopper=' ~ cifmw_hosted_cluster_handover_stopper] +
+        (['-e', 'hypervisor=' ~ hypervisor] if hypervisor is defined else [])
+      }}
+  register: _hosted_cluster_handover_bringup
+  changed_when: true
+  # The run is meant to end on the stopper. Anything else, including success,
+  # means the destination was not left where the restore expects it.
+  failed_when: >-
+    ('Failing on demand ' ~ cifmw_hosted_cluster_handover_stopper) not in
+    (_hosted_cluster_handover_bringup.stdout ~ _hosted_cluster_handover_bringup.stderr)
+
+- name: Restore the backup into the destination hosted cluster
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [cifmw_hosted_cluster_handover_scripts_dir ~ '/post_deployment.sh',
+         '--tags', 'backup-restore'] +
+        ['-e', 'cifmw_run_backup_restore_test=true',
+         '-e', 'cifmw_backup_restore_run_backup=false',
+         '-e', 'cifmw_backup_restore_run_cleanup=false',
+         '-e', 'cifmw_backup_restore_run_restore=true',
+         '-e', 'cifmw_backup_restore_create_workload=false',
+         '-e', 'cifmw_backup_restore_auto_ack=true',
+         '-e', 'cifmw_backup_restore_test_swift_data=false',
+         '-e', 'cifmw_openshift_adp_bsl_access_mode=ReadOnly',
+         '-e', 'cifmw_backup_restore_restore_dataplane=' ~ (cifmw_hosted_cluster_handover_restore_dataplane | bool | lower),
+         '-e', 'cifmw_backup_restore_infra_ready_timeout=' ~ cifmw_hosted_cluster_handover_ready_timeout,
+         '-e', 'cifmw_backup_restore_ctlplane_ready_timeout=' ~ cifmw_hosted_cluster_handover_ready_timeout,
+         '-e', 'cifmw_backup_restore_backup_timestamp=' ~ _hosted_cluster_handover_timestamp] +
+        (['-e'] | product(cifmw_hosted_cluster_handover_restore_vars) | flatten | list)
+      }}
+  register: _hosted_cluster_handover_restore
+  changed_when: true
+
+- name: Report the handover
+  ansible.builtin.debug:
+    msg: >-
+      Restored backup {{ _hosted_cluster_handover_timestamp }} into the destination
+      hosted cluster.
