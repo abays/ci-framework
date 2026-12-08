@@ -45,13 +45,14 @@ OpenShift cluster.
 ### Restore
 
 * `cifmw_backup_restore_backup_timestamp`: (String) Timestamp suffix that identifies the backup to restore (e.g. `20260311-081234`). **Required** when `cifmw_backup_restore_action` is `restore`.
-* `cifmw_backup_restore_restore_timeout`: (Integer) Seconds to wait for each Velero Restore to reach a terminal phase. Defaults to `900`.
+* `cifmw_backup_restore_restore_timeout`: (Integer) Seconds to wait for each Velero Restore to reach a terminal phase. Data Mover restores wait for every DataDownload to finish, and node-agent processes them serially per node, so keep this above the DataDownload `operationTimeout` (10m) multiplied by the number of PVCs per node. Defaults to `3600`.
 * `cifmw_backup_restore_infra_ready_timeout`: (String) Timeout for `oc wait` on `OpenStackControlPlaneInfrastructureReady`. Defaults to `20m`.
 * `cifmw_backup_restore_ctlplane_ready_timeout`: (String) Timeout for `oc wait` on control plane `Ready` after removing the deployment-stage annotation. Defaults to `10m`.
 * `cifmw_backup_restore_strict_restore`: (Boolean) Fail on Velero `PartiallyFailed` status when `true`; only warn when `false`. Defaults to `true`.
 * `cifmw_backup_restore_restore_content`: (String) Content flag passed to `restore_galera` (`--content`). Defaults to `data`.
 * `cifmw_backup_restore_edpm_deploy_timeout`: (String) Timeout for `oc wait` on the post-restore EDPM deployment. Defaults to `40m`.
-* `cifmw_backup_restore_pin_pvcs`: (Boolean) Enable PVC-to-node pinning during restore for WaitForFirstConsumer storage classes. Defaults to `false`.
+* `cifmw_backup_restore_pin_pvcs`: (Boolean) When `true` (default), restored PVCs whose StorageClass uses `volumeBindingMode: WaitForFirstConsumer` (LVMS/TopoLVM and similar) are pinned to their original nodes with pause Deployments, providing the consumer pod that both the scheduler and Velero's Data Mover require. Pinning is a no-op for `Immediate` classes. Disable only if the restore workloads provide their own consumers.
+* `cifmw_backup_restore_pin_pvcs_image`: (String) Image used by the pinning pods. It only has to run and stay alive, so `pause` is used. Override it when the cluster needs to pull the image from another registry. Defaults to `quay.io/openstack-k8s-operators/pause:3.9`.
 * `cifmw_backup_restore_restart_nova`: (Boolean) After the control plane is `Ready`, delete the Nova control plane pods (`nova-api`, `nova-scheduler`, `nova-metadata`, `nova-conductor`, `nova-novncproxy`) so they re-read the reconciled `cell_mappings`; otherwise the super-conductor can keep cached connections that use deleted cell DB users (OSPRH-39976). Defaults to `true`.
 * **Neutron–OVN** sync runs after the control plane is ready but before EDPM deployment, following [user guide Step 10](https://github.com/openstack-k8s-operators/dev-docs/blob/main/backup-restore/user-guide.md#step-10-verify-and-sync-neutron-to-ovn): `neutron-ovn-db-sync-util` runs in `log` mode first (`neutron-dist.conf`, `neutron.conf`, `neutron.conf.d`). **Repair** runs if `cifmw_backup_restore_ovn_db` is `false` (no OVN NB/SB file backup was taken), or if log-mode stdout/stderr contains a `WARNING` line—Neutron reports drift that way while still exiting 0. If OVN file backup/restore was enabled and log output has no `WARNING` lines, repair is skipped as redundant.
 

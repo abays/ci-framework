@@ -31,6 +31,10 @@
     _resources_backup_name: "openstack-backup-resources-{{ cifmw_backup_restore_backup_timestamp }}"
     _restore_suffix: "{{ lookup('pipe', 'date +%Y%m%d-%H%M%S') }}"
 
+- name: Derive PVC restore name
+  ansible.builtin.set_fact:
+    _pvc_restore_name: "openstack-restore-00-pvcs-{{ _restore_suffix }}"
+
 - name: Create temp directory for rendered templates
   ansible.builtin.tempfile:
     state: directory
@@ -150,61 +154,78 @@
     state: present
 
 # ========================================
-# Step 0.5: Pin PVCs to nodes (optional)
+# Step 0.5 + Step 1: Restore PVCs (Order 00)
 # ========================================
-- name: Pin PVCs to original nodes
-  ansible.builtin.include_tasks: restore_pin_pvcs.yml
-  when: cifmw_backup_restore_pin_pvcs | bool
+- name: Restore PVCs
+  block:
+    - name: Pin PVCs to original nodes
+      ansible.builtin.include_tasks: restore_pin_pvcs.yml
+      when: cifmw_backup_restore_pin_pvcs | bool
 
-# ========================================
-# Step 1: Restore PVCs (Order 00)
-# ========================================
-- name: Render PVC restore
-  ansible.builtin.template:
-    src: 01-restore-order-00-pvcs.yaml.j2
-    dest: "{{ _cifmw_backup_restore_rendered_dir.path }}/01-restore-order-00-pvcs.yaml"
-    mode: "0644"
-  vars:
-    pvc_backup_name: "{{ _pvc_backup_name }}"
-    restore_suffix: "{{ _restore_suffix }}"
+    - name: Render PVC restore
+      ansible.builtin.template:
+        src: 01-restore-order-00-pvcs.yaml.j2
+        dest: "{{ _cifmw_backup_restore_rendered_dir.path }}/01-restore-order-00-pvcs.yaml"
+        mode: "0644"
+      vars:
+        pvc_backup_name: "{{ _pvc_backup_name }}"
+        restore_suffix: "{{ _restore_suffix }}"
 
-- name: Pause before PVC restore
-  ansible.builtin.pause:
-    prompt: "Press Enter to restore PVCs, or Ctrl+C then 'A' to abort"
-  when: not (cifmw_backup_restore_auto_ack | bool)
+    - name: Pause before PVC restore
+      ansible.builtin.pause:
+        prompt: "Press Enter to restore PVCs, or Ctrl+C then 'A' to abort"
+      when: not (cifmw_backup_restore_auto_ack | bool)
 
-- name: Create PVC restore
-  kubernetes.core.k8s:
-    src: "{{ _cifmw_backup_restore_rendered_dir.path }}/01-restore-order-00-pvcs.yaml"
-    state: present
+    - name: Create PVC restore
+      kubernetes.core.k8s:
+        src: "{{ _cifmw_backup_restore_rendered_dir.path }}/01-restore-order-00-pvcs.yaml"
+        state: present
 
-- name: Wait for PVC restore
-  ansible.builtin.include_tasks: wait_for_restore.yml
-  vars:
-    _restore_name: "openstack-restore-00-pvcs-{{ _restore_suffix }}"
-    _step_name: "Step 1 (PVC restore)"
+    - name: Wait for PVC restore
+      ansible.builtin.include_tasks: wait_for_restore.yml
+      vars:
+        _restore_name: "{{ _pvc_restore_name }}"
+        _step_name: "Step 1 (PVC restore)"
 
-- name: Get PVC-pin dummy Deployments
-  kubernetes.core.k8s_info:
-    api_version: apps/v1
-    kind: Deployment
-    namespace: "{{ cifmw_backup_restore_namespace }}"
-    label_selectors:
-      - app=pvc-pin
-  register: _pvc_pin_deployments
-  when: cifmw_backup_restore_pin_pvcs | bool
+    # The pinning pods must outlive the DataDownloads: deleting them while a
+    # download is still running can unpin the PVC and strand the restore.
+    - name: Wait for DataDownloads to reach a terminal phase
+      ansible.builtin.command:
+        cmd: >-
+          oc get datadownload -n {{ cifmw_backup_restore_oadp_namespace }}
+          -l velero.io/restore-name={{ _pvc_restore_name }}
+          -o jsonpath='{range .items[*]}{.metadata.name}={.status.phase}{"\n"}{end}'
+      register: _datadownload_phases
+      changed_when: false
+      until: >-
+        (_datadownload_phases.stdout_lines | default([]))
+        | reject('search', '=(Completed|Failed|Canceled)$')
+        | list | length == 0
+      retries: "{{ (cifmw_backup_restore_restore_timeout | int / 10) | int }}"
+      delay: 10
+      when: cifmw_backup_restore_pin_pvcs | bool
+  always:
+    - name: Get PVC-pin dummy Deployments
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ cifmw_backup_restore_namespace }}"
+        label_selectors:
+          - app=pvc-pin
+      register: _pvc_pin_deployments
+      when: cifmw_backup_restore_pin_pvcs | bool
 
-- name: Delete dummy Deployments after PVC restore
-  kubernetes.core.k8s:
-    api_version: apps/v1
-    kind: Deployment
-    namespace: "{{ cifmw_backup_restore_namespace }}"
-    name: "{{ item.metadata.name }}"
-    state: absent
-  loop: "{{ _pvc_pin_deployments.resources | default([]) }}"
-  loop_control:
-    label: "{{ item.metadata.name }}"
-  when: cifmw_backup_restore_pin_pvcs | bool
+    - name: Delete dummy Deployments after PVC restore
+      kubernetes.core.k8s:
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ cifmw_backup_restore_namespace }}"
+        name: "{{ item.metadata.name }}"
+        state: absent
+      loop: "{{ _pvc_pin_deployments.resources | default([]) }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      when: cifmw_backup_restore_pin_pvcs | bool
 
 # ========================================
 # Step 2: Restore Foundation (Order 10)

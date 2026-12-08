@@ -16,26 +16,46 @@
 
 # Reusable task to wait for a Velero Restore to complete.
 #
+# Data Mover restores stay in WaitingForPluginOperations* while their
+# DataDownloads run. A failed DataDownload never recovers, but the restore only
+# reports it once every other download has timed out too, so waiting for a
+# terminal phase hides the real cause behind a generic timeout. Fail fast and
+# report the offending DataDownloads instead.
+#
 # Required variables:
 #   _restore_name: Name of the Velero Restore CR
 #   _step_name: Human-readable step name for log messages
 
 - name: "Wait for restore to complete - {{ _step_name }}"
-  ansible.builtin.command:
-    cmd: >-
-      oc get restore {{ _restore_name }}
-      -n {{ cifmw_backup_restore_oadp_namespace }}
-      -o jsonpath='{.status.phase}'
-  register: _restore_phase_raw
+  ansible.builtin.shell: |
+    set -o pipefail
+    phase=$(oc get restore {{ _restore_name }} -n {{ cifmw_backup_restore_oadp_namespace }} -o jsonpath='{.status.phase}')
+    echo "phase=${phase}"
+    case "${phase}" in
+      Completed|PartiallyFailed|Failed|FailedValidation) exit 0 ;;
+    esac
+    failed=$(oc get datadownload -n {{ cifmw_backup_restore_oadp_namespace }} \
+      -l velero.io/restore-name={{ _restore_name }} -o json 2>/dev/null | \
+      jq -r '.items[] | select(.status.phase == "Failed")
+        | "\(.spec.targetVolume.pvc) (\(.metadata.name), node \(.status.acceptedByNode // "unknown")): \(.status.message // "no message")"')
+    if [ -n "${failed}" ]; then
+      echo "datadownload_failed=true"
+      echo "${failed}"
+    fi
+  register: _restore_wait
   changed_when: false
-  until: _restore_phase_raw.stdout in ["Completed", "PartiallyFailed", "Failed", "FailedValidation"]
+  until: >-
+    (_restore_wait.stdout_lines | default([]))
+    | select('match', '^(phase=(Completed|PartiallyFailed|Failed|FailedValidation)|datadownload_failed=true)$')
+    | list | length > 0
   retries: "{{ (cifmw_backup_restore_restore_timeout | int / 10) | int }}"
   delay: 10
 
 - name: "Set restore phase fact - {{ _step_name }}"
   ansible.builtin.set_fact:
     _restore_phase:
-      stdout: "{{ _restore_phase_raw.stdout }}"
+      stdout: "{{ _restore_wait.stdout_lines | select('match', '^phase=') | map('regex_replace', '^phase=', '') | first | default('Unknown') }}"
+    _restore_datadownload_failed: "{{ _restore_wait.stdout_lines | select('match', '^datadownload_failed=true$') | list | length > 0 }}"
 
 - name: "Get restore details on non-Completed phase - {{ _step_name }}"
   ansible.builtin.shell: |
@@ -46,17 +66,31 @@
     oc get restore {{ _restore_name }} -n {{ cifmw_backup_restore_oadp_namespace }} \
       -o yaml
     echo ""
+    echo "=== DataDownloads ==="
+    oc get datadownload -n {{ cifmw_backup_restore_oadp_namespace }} \
+      -l velero.io/restore-name={{ _restore_name }} \
+      -o custom-columns=PVC:.spec.targetVolume.pvc,PHASE:.status.phase,NODE:.status.acceptedByNode,MESSAGE:.status.message 2>/dev/null || true
+    echo ""
     echo "=== Velero Restore Logs ==="
     oc -n {{ cifmw_backup_restore_oadp_namespace }} exec deployment/velero -- \
       ./velero restore logs {{ _restore_name }} 2>/dev/null | tail -50 || true
   register: _restore_details
   changed_when: false
-  when: _restore_phase.stdout != "Completed"
+  when: _restore_phase.stdout != "Completed" or _restore_datadownload_failed | bool
 
 - name: "Print restore diagnostics - {{ _step_name }}"
   ansible.builtin.debug:
     msg: "{{ _restore_details.stdout_lines }}"
-  when: _restore_phase.stdout != "Completed"
+  when: _restore_phase.stdout != "Completed" or _restore_datadownload_failed | bool
+
+- name: "Fail on failed DataDownloads - {{ _step_name }}"
+  ansible.builtin.fail:
+    msg: |
+      Restore {{ _restore_name }} is in {{ _restore_phase.stdout }} but its DataDownloads failed:
+      {{ _restore_wait.stdout_lines | reject('match', '^(phase=|datadownload_failed=true)') | list | join('\n') }}
+  when:
+    - _restore_datadownload_failed | bool
+    - _restore_phase.stdout != "Completed"
 
 - name: "Fail on Failed restore - {{ _step_name }}"
   ansible.builtin.fail:
