@@ -25,7 +25,7 @@ cifmw_openshift_adp_enable_node_agent: true
 # waiting for a consumer pod. Requires OADP 1.5 or newer, which is what the
 # dev-docs backup/restore guide prescribes for OCP 4.20+; older CRDs prune the
 # field. Keep cifmw_backup_restore_pin_pvcs disabled when this is enabled.
-cifmw_openshift_adp_ignore_delay_binding: false
+cifmw_openshift_adp_ignore_delay_binding: true
 
 # S3 backend (MinIO or other S3-compatible)
 cifmw_openshift_adp_s3_namespace: minio

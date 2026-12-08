@@ -85,7 +85,7 @@ cifmw_backup_restore_restore_content: data
 # Bind restored PVCs to their original nodes for WaitForFirstConsumer storage
 # classes (LVMS/topolvm, etc.). The pinning pods provide the consumer that the
 # StorageClass and Velero's Data Mover both require. No-op for Immediate classes.
-cifmw_backup_restore_pin_pvcs: true
+cifmw_backup_restore_pin_pvcs: false
 # Image used by the pinning pods; it only has to run and stay alive, so a
 # project-published mirror of pause:3.9 is used.
 cifmw_backup_restore_pin_pvcs_image: quay.io/openstack-k8s-operators/pause:3.9
